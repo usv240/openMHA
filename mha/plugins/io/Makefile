@@ -24,6 +24,11 @@ ifneq "$(PLATFORM)" "QNX"
 PLUGINS += MHAIOPortAudio
 endif
 
+# Sound IO through QNX message passing to an audio server (hearing-guard).
+ifeq "$(PLATFORM)" "QNX"
+PLUGINS += MHAIOqnxmsg
+endif
+
 ifeq "$(WITH_JACK)" "yes"
 PLUGINS += MHAIOJack MHAIOJackdb
 endif
@@ -56,6 +61,8 @@ $(BUILD_DIR)/MHAIOalsa$(PLUGIN_EXT): LDLIBS += -lasound
 ifeq "$(PLATFORM)" "QNX"
 # QNX's alsa/asound_qnx.h uses shm_handle_t, which <sys/types.h> only declares under _QNX_SOURCE.
 $(BUILD_DIR)/MHAIOalsa.o: CXXFLAGS += -D_QNX_SOURCE
+# SETIOV, name_open() and MsgSendv() are QNX extensions, hidden by -D_XOPEN_SOURCE.
+$(BUILD_DIR)/MHAIOqnxmsg.o: CXXFLAGS += -D_QNX_SOURCE
 endif
 
 $(BUILD_DIR)/MHAIOTCP$(PLUGIN_EXT) $(BUILD_DIR)/MHAIOAsterisk$(PLUGIN_EXT): $(BUILD_DIR)/mha_tcp.o
