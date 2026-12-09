@@ -63,6 +63,8 @@ ifeq "$(PLATFORM)" "QNX"
 $(BUILD_DIR)/MHAIOalsa.o: CXXFLAGS += -D_QNX_SOURCE
 # SETIOV, name_open() and MsgSendv() are QNX extensions, hidden by -D_XOPEN_SOURCE.
 $(BUILD_DIR)/MHAIOqnxmsg.o: CXXFLAGS += -D_QNX_SOURCE
+# The unit-test runner compiles MHAIOqnxmsg.cpp with its tests.
+$(BUILD_DIR)/unit-test-runner: CXXFLAGS += -D_QNX_SOURCE
 endif
 
 $(BUILD_DIR)/MHAIOTCP$(PLUGIN_EXT) $(BUILD_DIR)/MHAIOAsterisk$(PLUGIN_EXT): $(BUILD_DIR)/mha_tcp.o

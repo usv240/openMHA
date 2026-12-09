@@ -28,7 +28,18 @@
  *   block  (type 0x4802): header + output block (float, interleaved);
  *                         seq = seq of the input block it answers;
  *                         reply: header + next input block
+ *
+ * Errors: EPERM (wrong user) and EINVAL (block size or channels differ
+ * from the server's) are configuration errors: the loop stops and reports
+ * them, instead of retrying for ever while the server plays its fallback.
+ * EINTR (the server let us go while we were being signalled) resends the
+ * same block. Anything else, or no reply within 1 s, means the server is
+ * gone or stuck: reconnect.
  */
+
+// QNX Neutrino only (the Makefile builds the plugin only there; the guard keeps
+// the unit-test runner, which compiles this file with its tests, building elsewhere).
+#ifdef __QNXNTO__
 
 #include "mha_io_ifc.h"
 #include "mha_toolbox.h"
@@ -45,6 +56,7 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <cstdio>
 #include <iostream>
 
 #define ERR_SUCCESS 0
@@ -58,6 +70,7 @@ namespace {
     const uint16_t MSG_HELLO = 0x4801u;
     const uint16_t MSG_BLOCK = 0x4802u;
     const uint32_t MAGIC = 0x31474d48u;
+    const uint64_t EXCHANGE_TIMEOUT_NS = 1000000000u; // send plus reply
 
     struct msg_hdr {
         uint16_t type;
@@ -87,6 +100,7 @@ public:
 
 private:
     void loop();
+    void fail(const char* why);
 
     unsigned int fragsize;
     IOProcessEvent_t proc_event;
@@ -117,6 +131,17 @@ void io_qnxmsg_t::prepare(int inch, int outch)
 void io_qnxmsg_t::release()
 {
     in.reset(nullptr);
+}
+
+// Stops the processing loop with a configuration error, reported once
+// through stop_event (on this thread, as MHAIOalsa does).
+void io_qnxmsg_t::fail(const char* why)
+{
+    last_error.data = why;
+    snprintf(user_err_msg, MAX_USER_ERR, "MHAIOqnxmsg: %s", why);
+    std::cerr << user_err_msg << std::endl;
+    if (stop_event)
+        stop_event(stop_handle, 0, ERR_USER);
 }
 
 void io_qnxmsg_t::loop()
@@ -164,12 +189,26 @@ void io_qnxmsg_t::loop()
         }
         SETIOV(&riov[0], &rh, sizeof rh);
         SETIOV(&riov[1], in->buf, in_bytes);
+        // Bound the whole exchange: a server that is alive but no longer
+        // replies must not hold this thread (and cmd=stop) for ever.
+        uint64_t timeout = EXCHANGE_TIMEOUT_NS;
+        TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY,
+                     nullptr, &timeout, nullptr);
         if (MsgSendv(coid, siov, sparts, riov, 2) == -1) {
-            // Refused (EPERM, EINVAL, EBUSY) or the server is gone (ESRCH,
-            // EBADF): reconnect. A server restart costs no openMHA restart.
             int e = errno;
             send_errors.data++;
             last_error.data = strerror(e);
+            if (e == EINTR)
+                continue; // resend the same block
+            if (e == EPERM || e == EINVAL) {
+                name_close(coid);
+                fail(e == EPERM
+                     ? "the server refused this user (EPERM)"
+                     : "the server needs a different block size or channel count (EINVAL)");
+                return;
+            }
+            // Busy (EBUSY), gone (ESRCH, EBADF) or stuck (ETIMEDOUT):
+            // reconnect. A server restart costs no openMHA restart.
             name_close(coid);
             coid = -1;
             have_out = false;
@@ -180,12 +219,9 @@ void io_qnxmsg_t::loop()
         if (rh.magic != MAGIC || rh.type != MSG_BLOCK ||
             rh.channels != (unsigned)nch_in || rh.frames != fragsize) {
             send_errors.data++;
-            last_error.data = "server block does not match fragsize or nchannels_in";
             name_close(coid);
-            coid = -1;
-            have_out = false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            continue;
+            fail("the server's blocks do not match fragsize or nchannels_in");
+            return;
         }
         seq = rh.seq;
         if (!started) {
@@ -195,8 +231,7 @@ void io_qnxmsg_t::loop()
         }
         int err = proc_event(proc_handle, in.get(), &out);
         if (err != 0) {
-            if (coid != -1)
-                name_close(coid);
+            name_close(coid);
             if (stop_event)
                 stop_event(stop_handle, err, 0);
             return;
@@ -207,6 +242,8 @@ void io_qnxmsg_t::loop()
     }
     if (coid != -1)
         name_close(coid);
+    if (stop_event)
+        stop_event(stop_handle, 0, 0);
 }
 
 void io_qnxmsg_t::start()
@@ -220,8 +257,6 @@ void io_qnxmsg_t::stop()
     stop_request = true;
     if (main_loop.joinable())
         main_loop.join();
-    if (stop_event)
-        stop_event(stop_handle, 0, 0);
 }
 
 io_qnxmsg_t::io_qnxmsg_t(unsigned int ifragsize,
@@ -421,6 +456,8 @@ extern "C" {
 #endif
     }
 }
+#endif // __QNXNTO__
+
 /*
  * Local Variables:
  * compile-command: "make -C .."
