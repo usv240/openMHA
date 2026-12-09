@@ -25,6 +25,8 @@
 #include <asio/write.hpp>
 #include <asio/read_until.hpp>
 #include <thread>
+#include <memory>
+#include <set>
 
 #ifdef _WIN32
 #define getpid(x) _getpid(x)
@@ -51,6 +53,22 @@ class mhaserver_t : public fw_t {
         on_received_line(std::shared_ptr <mha_tcp::buffered_socket_t> c,
                          const std::string & l) override
         {
+            if (!mha->control_token.empty()) {
+                // --token-file: the first line of every connection must be
+                // the control token, else the connection is closed unused.
+                for (auto i = authenticated.begin(); i != authenticated.end();)
+                    i = i->expired() ? authenticated.erase(i) : std::next(i);
+                if (!authenticated.count(c)) {
+                    if (tokens_equal(l, mha->control_token)) {
+                        authenticated.insert(c);
+                        c->queue_write(mha->ack_ok);
+                        return true;
+                    }
+                    mha->logstring("connection refused: no control token\n");
+                    c->queue_write("control token required\n" + mha->ack_fail);
+                    return false;
+                }
+            }
             bool old_exit_request = mha->exit_request();
             c->queue_write(mha->on_received_line(l));
             bool new_exit_request = mha->exit_request();
@@ -58,6 +76,24 @@ class mhaserver_t : public fw_t {
                 shutdown();
             }
             return !new_exit_request;
+        }
+    private:
+        /** Connections that have sent the control token. Weak pointers, so
+         * a closed connection is not kept alive, and an address reused by a
+         * later connection never inherits the authentication. */
+        std::set<std::weak_ptr<mha_tcp::buffered_socket_t>,
+                 std::owner_less<std::weak_ptr<mha_tcp::buffered_socket_t>>>
+        authenticated;
+        /** Compares without an early exit, so the time taken does not tell
+         * how many leading characters of a guess were right. */
+        static bool tokens_equal(std::string a, const std::string & b)
+        {
+            while (a.size() && (a.back() == '\r' || a.back() == ' '))
+                a.pop_back();
+            unsigned char d = a.size() != b.size();
+            for (size_t i = 0; i < b.size(); ++i)
+                d |= (unsigned char)(i < a.size() ? a[i] : 0) ^ (unsigned char)b[i];
+            return d == 0;
         }
     };
     std::shared_ptr<tcp_server_t> tcpserver;
@@ -91,6 +127,9 @@ public:
         Calls on_received_line for every line received.
         @return exit code that can be used as process exit code */
     int run(unsigned short port, const std::string & _interface);
+    /** Require every TCP connection to start with this line (--token-file).
+        Empty: no token required (default, as before). */
+    std::string control_token;
 private:
     std::string ack_ok;
     std::string ack_fail;
@@ -162,6 +201,10 @@ void mhaserver_t::start_stdin_thread()
                     printf("%s\n", response_line.c_str());
                 }
             };
+            if (!control_token.empty()) {
+                asio::write(terminal_connection, asio::buffer(control_token + "\n"));
+                read_until_prompt();
+            }
 
             std::cout<<"mha ["<<nlines++<<"] ";
             while (std::getline(std::cin, stdin_line).good()) {
@@ -329,6 +372,8 @@ std::string mhaserver_t::on_received_line(const std::string& cmd)
 " --ok-ack=str | -o str     set ok acknowledgement string\n"\
 " --fail-ack=str | -f str   set failure acknowledgement string\n"\
 " --log=logfile             activate logging to logfile\n"\
+" --token-file=file         require every TCP connection to send the first\n"\
+"                           line of 'file' as its first line\n"\
 " --help | -h               show this help screen\n"\
 
 #ifndef NORELEASE_WARNING // This is not a release build. Add warning to output.
@@ -375,6 +420,7 @@ extern "C" int mhamain(int argc, char* argv[])
         unsigned short announce_port(0);
         std::string interface_("127.0.0.1");
         std::string logfile("");
+        std::string control_token("");
         // command line interface...
         int option;
         static struct option long_options[] = {
@@ -388,9 +434,10 @@ extern "C" int mhamain(int argc, char* argv[])
             {"fail-ack",   1, NULL, 'f'},
             {"log",        1, NULL, 'm'},
             {"daemon",     0, NULL, 'd'},
+            {"token-file", 1, NULL, 'k'},
             {NULL,         0, NULL, 0  }
         };
-        static char short_options[] = "qhp:a:o:f:i:dm:";
+        static char short_options[] = "qhp:a:o:f:i:dm:k:";
         while( (option = getopt_long(argc,argv,short_options,long_options,NULL)) > -1 ){
             switch( option ){
             case 'h' :
@@ -432,6 +479,20 @@ extern "C" int mhamain(int argc, char* argv[])
             case 't':
                 b_interactive = true;
                 break;
+            case 'k' : {
+                // Fail closed: an unreadable or empty token file is an error,
+                // never a silent fall-back to an open control port.
+                std::ifstream tf(optarg);
+                std::getline(tf, control_token);
+                while (control_token.size() && (control_token.back() == '\r' ||
+                                                control_token.back() == ' '))
+                    control_token.pop_back();
+                if (control_token.empty()) {
+                    fprintf(stderr, "mha: no control token in \"%s\"\n", optarg);
+                    exit(1);
+                }
+                break;
+            }
             };
         }
         if(!b_quiet) {
@@ -447,6 +508,7 @@ extern "C" int mhamain(int argc, char* argv[])
         do{
             server = new mhaserver_t(ack_ok,ack_fail,logfile,b_interactive);
             server->set_announce_port(announce_port);
+            server->control_token = control_token;
             if( !b_quiet )
                 for(int k=optind;k<argc;k++){
                     server->logstring("Parsing command line argument \""+std::string(argv[k])+"\", please wait.\n");
